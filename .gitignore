@@ -1,0 +1,15 @@
+# Virtual environments
+venv/
+env/
+.env/
+.venv/
+__pycache__/
+*.pyc
+
+# Checkpoints and models
+*.pt
+*.pth
+weights/
+
+# Data
+data/

@@ -1,0 +1,9 @@
+torch
+torchvision
+tifffile
+opencv-python
+pillow
+albumentations
+scikit-learn
+matplotlib
+tqdm

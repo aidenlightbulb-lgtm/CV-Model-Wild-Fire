@@ -108,7 +108,7 @@ def validate(model, dataloader, criterion, device):
 
 def main():
     # --- Configuration ---
-    num_epochs = 50
+    num_epochs = 10
     batch_size = 16
     learning_rate = 1e-4
     weights_dir = "../weights"  # Assuming script runs from src/

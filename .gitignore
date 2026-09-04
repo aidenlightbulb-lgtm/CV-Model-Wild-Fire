@@ -11,5 +11,8 @@ __pycache__/
 *.pth
 weights/
 
-# Data
+# Data and datasets
 data/
+*.zip
+FLAME 3 CV Dataset (Sycan Marsh)/
+the_wildfire_dataset_2n_version/

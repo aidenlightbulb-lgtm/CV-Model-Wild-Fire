@@ -87,15 +87,16 @@ class WildfireMultiModalDataset(Dataset):
         if len(thermal.shape) == 2:
             thermal = np.expand_dims(thermal, axis=-1)
             
-        # 3. Stack to 4 channels
+        # 3. Letterbox both to exactly 640x512 (W=640, H=512) BEFORE concatenation
+        rgb = letterbox_image(rgb, target_size=(512, 640))
+        thermal = letterbox_image(thermal, target_size=(512, 640))
+            
+        # 4. Stack to 4 channels
         # Normalize RGB to 0.0 - 1.0 as float32 to match Thermal range
         rgb = rgb.astype(np.float32) / 255.0
         
         # Concatenate into [R, G, B, Thermal]
-        image_4c = np.concatenate([rgb, thermal], axis=-1) # Shape: (H, W, 4)
-        
-        # 4. Letterbox to exactly 640x512 (W=640, H=512)
-        image_4c = letterbox_image(image_4c, target_size=(512, 640))
+        image_4c = np.concatenate([rgb, thermal], axis=-1) # Shape: (512, 640, 4)
         
         # 5. Apply Augmentations (Albumentations natively supports 4+ channels)
         if self.transform is not None:
@@ -119,14 +120,7 @@ def get_transforms(is_train=True):
         return A.Compose([
             A.HorizontalFlip(p=0.5),
             A.VerticalFlip(p=0.5),
-            A.ShiftScaleRotate(
-                shift_limit=0.0625, 
-                scale_limit=0.1, 
-                rotate_limit=15, 
-                p=0.5, 
-                border_mode=cv2.BORDER_CONSTANT, 
-                value=0
-            ),
+            A.Affine(scale=(0.9, 1.1), translate_percent=(-0.0625, 0.0625), rotate=(-15, 15), p=0.5, cval=0),
             ToTensorV2() # Converts HWC to CHW and creates torch Tensor
         ])
     else:

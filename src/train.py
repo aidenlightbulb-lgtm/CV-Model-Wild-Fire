@@ -1,4 +1,6 @@
 import os
+import glob
+import random
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -121,20 +123,70 @@ def main():
     print(f"Using device: {device}")
     
     # --- Data Loading ---
-    # TODO: Populate `train_data` and `val_data` with your actual file paths and labels
-    # Format expected: [{'rgb_path': 'path/to/img.jpg', 'thermal_path': 'path/to/thermal.tiff', 'label': 1}, ...]
-    train_data = [] 
-    val_data = []
+    def scan_flame3(base_dir, label):
+        data = []
+        if not os.path.exists(base_dir):
+            return data
+        rgb_files = glob.glob(os.path.join(base_dir, '**', '*.jpg'), recursive=True)
+        tiff_files = glob.glob(os.path.join(base_dir, '**', '*.tiff'), recursive=True)
+        
+        # Match by filename without extension
+        tiff_dict = {os.path.splitext(os.path.basename(p))[0]: p for p in tiff_files}
+        
+        for rgb_path in rgb_files:
+            base = os.path.splitext(os.path.basename(rgb_path))[0]
+            if base in tiff_dict:
+                data.append({'rgb_path': rgb_path, 'thermal_path': tiff_dict[base], 'label': label})
+        return data
+
+    def scan_wildfire(base_dir):
+        data = []
+        if not os.path.exists(base_dir):
+            return data
+        
+        files = glob.glob(os.path.join(base_dir, '**', '*.jpg'), recursive=True) + \
+                glob.glob(os.path.join(base_dir, '**', '*.png'), recursive=True)
+                
+        for f in files:
+            path_lower = f.lower()
+            if 'no_fire' in path_lower or 'nofire' in path_lower or 'nowildfire' in path_lower:
+                label = 0
+            else:
+                label = 1
+            data.append({'rgb_path': f, 'thermal_path': None, 'label': label})
+        return data
+
+    # 1. Load FLAME 3 and split (80% train, 20% val)
+    flame3_fire = scan_flame3(os.path.join('FLAME 3 CV Dataset (Sycan Marsh)', 'Fire'), label=1)
+    flame3_no_fire = scan_flame3(os.path.join('FLAME 3 CV Dataset (Sycan Marsh)', 'No_Fire'), label=0)
+    
+    flame3_all = flame3_fire + flame3_no_fire
+    random.seed(42)
+    random.shuffle(flame3_all)
+    
+    split_idx = int(0.8 * len(flame3_all))
+    flame3_train = flame3_all[:split_idx]
+    flame3_val = flame3_all[split_idx:]
+    
+    # 2. Load Wildfire Dataset (already split)
+    wildfire_train = scan_wildfire(os.path.join('the_wildfire_dataset_2n_version', 'train'))
+    wildfire_val = scan_wildfire(os.path.join('the_wildfire_dataset_2n_version', 'val'))
+    
+    # 3. Combine datasets
+    train_data = flame3_train + wildfire_train
+    val_data = flame3_val + wildfire_val
+    
+    print(f"Found {len(train_data)} training samples and {len(val_data)} validation samples.")
     
     if len(train_data) == 0:
-        print("Please populate train_data and val_data lists in train.py before running.")
+        print("Warning: No training data found. Please check data paths.")
         return
         
     train_dataset = WildfireMultiModalDataset(train_data, transform=get_transforms(is_train=True))
     val_dataset = WildfireMultiModalDataset(val_data, transform=get_transforms(is_train=False))
     
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=4, pin_memory=True)
-    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, num_workers=4, pin_memory=True)
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=0, pin_memory=True)
+    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, num_workers=0, pin_memory=True)
     
     # --- Model, Loss, Optimizer ---
     model = build_model(pretrained=True).to(device)
@@ -144,7 +196,7 @@ def main():
     criterion = FocalLoss(alpha=0.75, gamma=2.0, reduction='mean')
     
     optimizer = optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-4)
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=0.5, patience=5, verbose=True)
+    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=0.5, patience=5)
     
     # --- Training Loop ---
     best_f1 = 0.0

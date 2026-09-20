@@ -1,19 +1,39 @@
 import os
 import io
+import sys
+import ssl
 import argparse
 import urllib.request
+import urllib.error
 import numpy as np
 import torch
 from PIL import Image
 
+# Ensure stdout and stderr handle unicode safely on Windows terminals
+if sys.platform == "win32":
+    try:
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+        sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+
 from model import build_model
 from dataset import letterbox_image
 
+def create_ssl_context():
+    """Create a permissive SSL context to prevent certificate failures on some networks."""
+    try:
+        ctx = ssl.create_default_context()
+        return ctx
+    except Exception:
+        ctx = ssl._create_unverified_context()
+        return ctx
+
 def load_image(source: str):
     """
-    Efficiently loads an image from either a web URL or a local file path.
+    Loads an image from either a web URL or a local file path.
     Uses PIL to automatically handle formats (JPEG, PNG, WEBP, etc.) and convert to RGB.
-    Returns a numpy array of shape (H, W, 3) with uint8 RGB values.
+    Returns a numpy array of shape (H, W, 3) with uint8 RGB values, or None if failed.
     """
     source = source.strip().strip('"').strip("'")
     if not source:
@@ -21,33 +41,63 @@ def load_image(source: str):
 
     try:
         if source.startswith(('http://', 'https://')):
-            print(f"Fetching: {source[:80]}...")
-            req = urllib.request.Request(source, headers={'User-Agent': 'Mozilla/5.0'})
-            with urllib.request.urlopen(req, timeout=10) as response:
-                img_bytes = response.read()
-            pil_img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+            print(f"Fetching: {source}")
+            headers = {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+            }
+            req = urllib.request.Request(source, headers=headers)
+            
+            # First try with default SSL context, fallback to unverified if certificate error occurs
+            try:
+                resp = urllib.request.urlopen(req, timeout=15)
+            except urllib.error.URLError as e:
+                if "CERTIFICATE_VERIFY_FAILED" in str(e):
+                    unverified_ctx = ssl._create_unverified_context()
+                    resp = urllib.request.urlopen(req, context=unverified_ctx, timeout=15)
+                else:
+                    raise e
+                    
+            with resp:
+                img_bytes = resp.read()
+                
+            if not img_bytes:
+                print("[ERROR] Received empty response from URL.")
+                return None
+
+            try:
+                pil_img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+            except Exception:
+                print("[ERROR] Could not decode image data. Please ensure the URL links directly to an image file (e.g., .jpg, .png), not a webpage.")
+                return None
         else:
             if not os.path.exists(source):
-                print(f"❌ File not found: {source}")
+                print(f"[ERROR] Local file not found: {source}")
                 return None
             pil_img = Image.open(source).convert("RGB")
             
         return np.array(pil_img)
+
+    except urllib.error.HTTPError as e:
+        print(f"[ERROR] HTTP {e.code}: {e.reason}. Make sure the link is publicly accessible.")
+        return None
+    except urllib.error.URLError as e:
+        print(f"[ERROR] Network error: {e.reason}")
+        return None
     except Exception as e:
-        print(f"❌ Error loading image: {e}")
+        print(f"[ERROR] Failed to load image: {e}")
         return None
 
 def preprocess_image(rgb: np.ndarray):
     """
-    Prepares the RGB image for the 4-channel EarlyFusionResNet18:
+    Prepares RGB image for the 4-channel EarlyFusionResNet18:
     1. Letterboxes RGB directly to (512, 640).
-    2. Pre-allocates a 4-channel tensor where the 4th channel (dummy thermal) is zeroed out.
-    Avoids redundant resizing/letterboxing of empty dummy channels.
+    2. Pre-allocates a 4-channel tensor where the 4th channel (thermal) is zeroed.
     """
     # Resize & pad RGB to target size (512, 640)
     rgb_letterboxed = letterbox_image(rgb, target_size=(512, 640))
     
-    # Pre-allocate 4-channel float32 buffer directly with zeros
+    # Pre-allocate 4-channel float32 buffer with zeros
     # Channel 0, 1, 2 = RGB (normalized 0.0 - 1.0), Channel 3 = Thermal (0.0)
     image_4c = np.zeros((512, 640, 4), dtype=np.float32)
     image_4c[:, :, :3] = rgb_letterboxed.astype(np.float32) / 255.0
@@ -72,30 +122,50 @@ def predict(model, device, image_source: str):
     print("\n" + "=" * 45)
     print(f"  Probability of Fire: {prob * 100:.2f}%")
     if pred:
-        print("  Prediction: 🔥 FIRE DETECTED 🔥")
+        print("  Prediction: [!] FIRE DETECTED")
     else:
-        print("  Prediction: 🌲 NO FIRE 🌲")
+        print("  Prediction: [OK] NO FIRE")
     print("=" * 45 + "\n")
+
+def find_weights_path(weights_arg: str):
+    """Search for weights file in common project directories."""
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    project_root = os.path.normpath(os.path.join(script_dir, '..'))
+
+    candidates = [
+        weights_arg,
+        os.path.join(script_dir, weights_arg),
+        os.path.join(project_root, weights_arg),
+        os.path.join(project_root, 'weights', 'best_model.pt'),
+        os.path.join(script_dir, 'weights', 'best_model.pt'),
+        os.path.join(os.getcwd(), weights_arg),
+        os.path.join(os.getcwd(), 'weights', 'best_model.pt'),
+    ]
+
+    for path in candidates:
+        if path and os.path.exists(path):
+            return os.path.abspath(path)
+    return None
 
 def main():
     parser = argparse.ArgumentParser(description="Test wildfire model on an image from the web or local disk.")
     parser.add_argument("source", nargs="?", default=None, help="Image URL or local file path (optional)")
-    parser.add_argument("--weights", type=str, default="../weights/best_model.pt", help="Path to model weights")
+    parser.add_argument("--weights", type=str, default="weights/best_model.pt", help="Path to model weights")
     args = parser.parse_args()
 
-    # Locate weights relative to this script
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    weights_path = os.path.normpath(os.path.join(current_dir, args.weights))
-    
-    if not os.path.exists(weights_path):
-        print(f"❌ Error: Weights not found at {weights_path}")
+    weights_path = find_weights_path(args.weights)
+    if not weights_path:
+        print("[ERROR] Model weights could not be found.")
+        print("Checked default locations such as 'weights/best_model.pt'.")
+        print("Please train the model first or specify --weights <path>.")
         return
 
+    print(f"Loading weights from: {weights_path}")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
     # Load Model ONCE into memory
-    print("Loading model...")
+    print("Loading model architecture...")
     model = build_model(pretrained=False)
     checkpoint = torch.load(weights_path, map_location=device, weights_only=False)
     model.load_state_dict(checkpoint['model_state_dict'])
@@ -103,12 +173,12 @@ def main():
     model.eval()
     print("Model loaded successfully!\n")
 
-    # Mode 1: Single command-line argument passed
+    # Mode 1: Single argument passed
     if args.source:
         predict(model, device, args.source)
         return
 
-    # Mode 2: Interactive loop (keeps model in memory, tests multiple images instantly)
+    # Mode 2: Interactive loop (keeps model in memory for fast testing)
     print("Enter an image URL or local file path to test (or type 'q' or 'exit' to quit):")
     while True:
         try:
@@ -122,6 +192,8 @@ def main():
         except (KeyboardInterrupt, EOFError):
             print("\nExiting.")
             break
+        except Exception as err:
+            print(f"[ERROR] An unexpected error occurred: {err}")
 
 if __name__ == "__main__":
     main()

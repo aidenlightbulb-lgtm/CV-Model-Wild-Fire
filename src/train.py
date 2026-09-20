@@ -9,17 +9,17 @@ from torch.utils.data import DataLoader
 from sklearn.metrics import accuracy_score, recall_score, f1_score
 from tqdm import tqdm
 
-from dataset import WildfireMultiModalDataset, get_transforms
+from dataset import WildfireMultiModalDataset, get_transforms, get_rgb_transforms
 from model import build_model
 
 class FocalLoss(nn.Module):
     """
-    Focal Loss to address severe class imbalance (e.g., 622 Fire vs 116 No Fire).
+    Focal Loss to address class imbalance.
     It down-weights well-classified examples and focuses on hard examples.
     """
-    def __init__(self, alpha=0.75, gamma=2.0, reduction='mean'):
+    def __init__(self, alpha=0.55, gamma=2.0, reduction='mean'):
         """
-        alpha: weighting factor for the rare class (Fire)
+        alpha: balanced weighting factor (0.55 prevents excessive false alarms from glare/fog)
         gamma: focusing parameter to down-weight easy examples
         """
         super(FocalLoss, self).__init__()
@@ -157,8 +157,13 @@ def main():
         return data
 
     # 1. Load FLAME 3 and split (80% train, 20% val)
-    flame3_fire = scan_flame3(os.path.join('FLAME 3 CV Dataset (Sycan Marsh)', 'Fire'), label=1)
-    flame3_no_fire = scan_flame3(os.path.join('FLAME 3 CV Dataset (Sycan Marsh)', 'No_Fire'), label=0)
+    flame3_fire_dir = os.path.join('FLAME 3 CV Dataset (Sycan Marsh)', 'Fire')
+    flame3_no_fire_dir = os.path.join('FLAME 3 CV Dataset (Sycan Marsh)', 'No Fire')
+    if not os.path.exists(flame3_no_fire_dir):
+        flame3_no_fire_dir = os.path.join('FLAME 3 CV Dataset (Sycan Marsh)', 'No_Fire')
+
+    flame3_fire = scan_flame3(flame3_fire_dir, label=1)
+    flame3_no_fire = scan_flame3(flame3_no_fire_dir, label=0)
     
     flame3_all = flame3_fire + flame3_no_fire
     random.seed(42)
@@ -177,13 +182,24 @@ def main():
     val_data = flame3_val + wildfire_val
     
     print(f"Found {len(train_data)} training samples and {len(val_data)} validation samples.")
+    print(f"  FLAME 3: {len(flame3_fire)} Fire, {len(flame3_no_fire)} No Fire")
     
     if len(train_data) == 0:
         print("Warning: No training data found. Please check data paths.")
         return
         
-    train_dataset = WildfireMultiModalDataset(train_data, transform=get_transforms(is_train=True))
-    val_dataset = WildfireMultiModalDataset(val_data, transform=get_transforms(is_train=False))
+    train_dataset = WildfireMultiModalDataset(
+        train_data, 
+        transform=get_transforms(is_train=True),
+        rgb_transform=get_rgb_transforms(is_train=True),
+        is_train=True
+    )
+    val_dataset = WildfireMultiModalDataset(
+        val_data, 
+        transform=get_transforms(is_train=False),
+        rgb_transform=None,
+        is_train=False
+    )
     
     train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=0, pin_memory=True)
     val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, num_workers=0, pin_memory=True)
@@ -191,9 +207,8 @@ def main():
     # --- Model, Loss, Optimizer ---
     model = build_model(pretrained=True).to(device)
     
-    # Using Focal Loss to handle the class imbalance (622 Fire vs 116 No Fire)
-    # Alpha = 0.75 gives more weight to the rare class if it is '1'. Adjust based on which is 1.
-    criterion = FocalLoss(alpha=0.75, gamma=2.0, reduction='mean')
+    # Using Focal Loss with alpha=0.55 to prevent false alarms from bright sun glare/fog
+    criterion = FocalLoss(alpha=0.55, gamma=2.0, reduction='mean')
     
     optimizer = optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-4)
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=0.5, patience=5)

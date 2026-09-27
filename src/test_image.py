@@ -19,6 +19,7 @@ if sys.platform == "win32":
 
 from model import build_model
 from dataset import letterbox_image
+from uv_validation import UVSensorMonitor, verify_fire_detections
 
 def create_ssl_context():
     """Create a permissive SSL context to prevent certificate failures on some networks."""
@@ -106,7 +107,7 @@ def preprocess_image(rgb: np.ndarray):
     tensor = torch.from_numpy(image_4c.transpose(2, 0, 1)).unsqueeze(0)
     return tensor
 
-def predict(model, device, image_source: str):
+def predict(model, device, image_source: str, uv_monitor=None, args=None):
     """Loads image, runs inference, and displays results."""
     rgb = load_image(image_source)
     if rgb is None:
@@ -117,15 +118,41 @@ def predict(model, device, image_source: str):
     with torch.no_grad():
         output = model(input_tensor)
         prob = torch.sigmoid(output).item()
-        pred = (prob > 0.5)
 
-    print("\n" + "=" * 45)
-    print(f"  Probability of Fire: {prob * 100:.2f}%")
-    if pred:
-        print("  Prediction: [!] FIRE DETECTED")
+    print("\n" + "=" * 55)
+    print(f"  Raw CV Probability: {prob * 100:.2f}%")
+    
+    if uv_monitor and args:
+        uv_status = uv_monitor.get_uv_status()
+        detections = [{'label': 'fire', 'confidence': prob, 'bbox': None}]
+        
+        fused = verify_fire_detections(
+            detections=detections,
+            uv_status=uv_status,
+            cv_conf_threshold=args.uv_conf_thresh,
+            uv_pulse_threshold=args.uv_pulse_thresh,
+            suppress_unverified=False
+        )
+        
+        d = fused[0]
+        print(f"  UV Sensor Status  : {uv_status['raw_pulse_count']} pulses/window (score: {uv_status['uv_score']:.2f})")
+        print(f"  Fusion Status     : {d['fusion_status']}")
+        print(f"  Final Probability : {d['confidence'] * 100:.2f}%")
+        
+        if d['fusion_status'] == 'VERIFIED_FLAME':
+            print("  Prediction        : [!] VERIFIED FIRE DETECTED")
+        elif d['fusion_status'] == 'UNVERIFIED_CANDIDATE':
+            print("  Prediction        : [?] UNVERIFIED FIRE (Possible False Positive)")
+        else:
+            pred = d['confidence'] > args.uv_conf_thresh
+            print(f"  Prediction        : {'[!] FIRE DETECTED' if pred else '[OK] NO FIRE'}")
     else:
-        print("  Prediction: [OK] NO FIRE")
-    print("=" * 45 + "\n")
+        pred = (prob > 0.5)
+        if pred:
+            print("  Prediction        : [!] FIRE DETECTED")
+        else:
+            print("  Prediction        : [OK] NO FIRE")
+    print("=" * 55 + "\n")
 
 def find_weights_path(weights_arg: str):
     """Search for weights file in common project directories."""
@@ -151,6 +178,14 @@ def main():
     parser = argparse.ArgumentParser(description="Test wildfire model on an image from the web or local disk.")
     parser.add_argument("source", nargs="?", default=None, help="Image URL or local file path (optional)")
     parser.add_argument("--weights", type=str, default="weights/best_model.pt", help="Path to model weights")
+    
+    # UV Sensor Fusion Arguments
+    parser.add_argument("--uv-pin", type=int, default=18, help="GPIO pin for UV sensor")
+    parser.add_argument("--uv-window", type=int, default=500, help="Sliding window duration in ms")
+    parser.add_argument("--uv-conf-thresh", type=float, default=0.50, help="Minimum CV confidence to verify")
+    parser.add_argument("--uv-pulse-thresh", type=int, default=3, help="Minimum UV pulses in window to verify")
+    parser.add_argument("--mock-uv", action="store_true", help="Force mock mode for UV sensor (default: auto-detect)")
+    
     args = parser.parse_args()
 
     weights_path = find_weights_path(args.weights)
@@ -173,27 +208,38 @@ def main():
     model.eval()
     print("Model loaded successfully!\n")
 
-    # Mode 1: Single argument passed
-    if args.source:
-        predict(model, device, args.source)
-        return
+    # Initialize UV Sensor Monitor
+    print("Initializing UV Sensor Monitor...")
+    uv_monitor = UVSensorMonitor(
+        pin=args.uv_pin, 
+        mock_mode=args.mock_uv, 
+        window_duration_ms=args.uv_window
+    )
 
-    # Mode 2: Interactive loop (keeps model in memory for fast testing)
-    print("Enter an image URL or local file path to test (or type 'q' or 'exit' to quit):")
-    while True:
-        try:
-            user_input = input("Image URL / Path > ").strip()
-            if not user_input:
-                continue
-            if user_input.lower() in ('q', 'quit', 'exit'):
-                print("Exiting.")
+    try:
+        # Mode 1: Single argument passed
+        if args.source:
+            predict(model, device, args.source, uv_monitor=uv_monitor, args=args)
+            return
+
+        # Mode 2: Interactive loop (keeps model in memory for fast testing)
+        print("Enter an image URL or local file path to test (or type 'q' or 'exit' to quit):")
+        while True:
+            try:
+                user_input = input("Image URL / Path > ").strip()
+                if not user_input:
+                    continue
+                if user_input.lower() in ('q', 'quit', 'exit'):
+                    print("Exiting.")
+                    break
+                predict(model, device, user_input, uv_monitor=uv_monitor, args=args)
+            except (KeyboardInterrupt, EOFError):
+                print("\nExiting.")
                 break
-            predict(model, device, user_input)
-        except (KeyboardInterrupt, EOFError):
-            print("\nExiting.")
-            break
-        except Exception as err:
-            print(f"[ERROR] An unexpected error occurred: {err}")
+            except Exception as err:
+                print(f"[ERROR] An unexpected error occurred: {err}")
+    finally:
+        uv_monitor.cleanup()
 
 if __name__ == "__main__":
     main()

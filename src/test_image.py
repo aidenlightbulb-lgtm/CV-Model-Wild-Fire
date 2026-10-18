@@ -1,13 +1,13 @@
-import os
-import io
-import sys
-import ssl
-import argparse
-import urllib.request
-import urllib.error
-import numpy as np
-import torch
-from PIL import Image
+import os  # File path operations
+import io  # In-memory byte streams for downloaded images
+import sys  # System/terminal configuration
+import ssl  # HTTPS certificate handling
+import argparse  # Command-line argument parsing
+import urllib.request  # Downloading images from web URLs
+import urllib.error  # Catching HTTP and network errors
+import numpy as np  # Array manipulation
+import torch  # PyTorch model inference
+from PIL import Image  # Loading and decoding image files
 
 # Ensure stdout and stderr handle unicode safely on Windows terminals
 if sys.platform == "win32":
@@ -15,19 +15,19 @@ if sys.platform == "win32":
         sys.stdout.reconfigure(encoding='utf-8', errors='replace')
         sys.stderr.reconfigure(encoding='utf-8', errors='replace')
     except Exception:
-        pass
+        pass  # Ignore if terminal does not support reconfiguring
 
-from model import build_model
-from dataset import letterbox_image
-from uv_validation import UVSensorMonitor, verify_fire_detections
+from model import build_model  # Builds the 4-channel ResNet-18 architecture
+from dataset import letterbox_image  # Resizes and pads images to (512, 640)
+from uv_validation import UVSensorMonitor, verify_fire_detections  # Hardware UV sensor fusion
 
 def create_ssl_context():
     """Create a permissive SSL context to prevent certificate failures on some networks."""
     try:
-        ctx = ssl.create_default_context()
+        ctx = ssl.create_default_context()  # Try standard secure SSL context first
         return ctx
     except Exception:
-        ctx = ssl._create_unverified_context()
+        ctx = ssl._create_unverified_context()  # Fall back to unverified SSL if needed
         return ctx
 
 def load_image(source: str):
@@ -36,13 +36,16 @@ def load_image(source: str):
     Uses PIL to automatically handle formats (JPEG, PNG, WEBP, etc.) and convert to RGB.
     Returns a numpy array of shape (H, W, 3) with uint8 RGB values, or None if failed.
     """
+    # Strip extra spaces or quotes around the file path or URL
     source = source.strip().strip('"').strip("'")
     if not source:
         return None
 
     try:
+        # Case 1: Source is a web URL
         if source.startswith(('http://', 'https://')):
             print(f"Fetching: {source}")
+            # Spoof a standard browser User-Agent so websites don't block the download
             headers = {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
                 'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
@@ -59,6 +62,7 @@ def load_image(source: str):
                 else:
                     raise e
                     
+            # Read raw image bytes from the HTTP response
             with resp:
                 img_bytes = resp.read()
                 
@@ -66,18 +70,20 @@ def load_image(source: str):
                 print("[ERROR] Received empty response from URL.")
                 return None
 
+            # Decode raw bytes into a 3-channel RGB PIL image
             try:
                 pil_img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
             except Exception:
                 print("[ERROR] Could not decode image data. Please ensure the URL links directly to an image file (e.g., .jpg, .png), not a webpage.")
                 return None
+        # Case 2: Source is a local file path on disk
         else:
             if not os.path.exists(source):
                 print(f"[ERROR] Local file not found: {source}")
                 return None
-            pil_img = Image.open(source).convert("RGB")
+            pil_img = Image.open(source).convert("RGB")  # Open local file and convert to RGB
             
-        return np.array(pil_img)
+        return np.array(pil_img)  # Convert PIL image to a NumPy array (H, W, 3)
 
     except urllib.error.HTTPError as e:
         print(f"[ERROR] HTTP {e.code}: {e.reason}. Make sure the link is publicly accessible.")
@@ -109,23 +115,27 @@ def preprocess_image(rgb: np.ndarray):
 
 def predict(model, device, image_source: str, uv_monitor=None, args=None):
     """Loads image, runs inference, and displays results."""
-    rgb = load_image(image_source)
+    rgb = load_image(image_source)  # Load image from URL or file path
     if rgb is None:
         return
 
+    # Prepare 4-channel input tensor and send to GPU/CPU
     input_tensor = preprocess_image(rgb).to(device)
 
+    # Run model inference without tracking gradients
     with torch.no_grad():
-        output = model(input_tensor)
-        prob = torch.sigmoid(output).item()
+        output = model(input_tensor)  # Raw logit score
+        prob = torch.sigmoid(output).item()  # Convert logit to probability (0.0 to 1.0)
 
     print("\n" + "=" * 55)
     print(f"  Raw CV Probability: {prob * 100:.2f}%")
     
+    # If UV sensor monitor is active, combine camera prediction with UV pulse data
     if uv_monitor and args:
-        uv_status = uv_monitor.get_uv_status()
+        uv_status = uv_monitor.get_uv_status()  # Read current UV pulse count and score
         detections = [{'label': 'fire', 'confidence': prob, 'bbox': None}]
         
+        # Verify the camera's fire prediction against UV sensor activity
         fused = verify_fire_detections(
             detections=detections,
             uv_status=uv_status,
@@ -134,11 +144,12 @@ def predict(model, device, image_source: str, uv_monitor=None, args=None):
             suppress_unverified=False
         )
         
-        d = fused[0]
+        d = fused[0]  # Extract the fused result
         print(f"  UV Sensor Status  : {uv_status['raw_pulse_count']} pulses/window (score: {uv_status['uv_score']:.2f})")
         print(f"  Fusion Status     : {d['fusion_status']}")
         print(f"  Final Probability : {d['confidence'] * 100:.2f}%")
         
+        # Print final human-readable alert based on fusion status
         if d['fusion_status'] == 'VERIFIED_FLAME':
             print("  Prediction        : [!] VERIFIED FIRE DETECTED")
         elif d['fusion_status'] == 'UNVERIFIED_CANDIDATE':
@@ -147,6 +158,7 @@ def predict(model, device, image_source: str, uv_monitor=None, args=None):
             pred = d['confidence'] > args.uv_conf_thresh
             print(f"  Prediction        : {'[!] FIRE DETECTED' if pred else '[OK] NO FIRE'}")
     else:
+        # Camera-only prediction (50% probability cutoff)
         pred = (prob > 0.5)
         if pred:
             print("  Prediction        : [!] FIRE DETECTED")
@@ -156,9 +168,10 @@ def predict(model, device, image_source: str, uv_monitor=None, args=None):
 
 def find_weights_path(weights_arg: str):
     """Search for weights file in common project directories."""
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    project_root = os.path.normpath(os.path.join(script_dir, '..'))
+    script_dir = os.path.dirname(os.path.abspath(__file__))  # Folder containing this script (src/)
+    project_root = os.path.normpath(os.path.join(script_dir, '..'))  # Parent project folder
 
+    # List of possible locations where best_model.pt might live
     candidates = [
         weights_arg,
         os.path.join(script_dir, weights_arg),
@@ -169,12 +182,14 @@ def find_weights_path(weights_arg: str):
         os.path.join(os.getcwd(), 'weights', 'best_model.pt'),
     ]
 
+    # Return the first path that actually exists on disk
     for path in candidates:
         if path and os.path.exists(path):
             return os.path.abspath(path)
     return None
 
 def main():
+    # Define command-line arguments
     parser = argparse.ArgumentParser(description="Test wildfire model on an image from the web or local disk.")
     parser.add_argument("source", nargs="?", default=None, help="Image URL or local file path (optional)")
     parser.add_argument("--weights", type=str, default="weights/best_model.pt", help="Path to model weights")
@@ -186,8 +201,9 @@ def main():
     parser.add_argument("--uv-pulse-thresh", type=int, default=3, help="Minimum UV pulses in window to verify")
     parser.add_argument("--mock-uv", action="store_true", help="Force mock mode for UV sensor (default: auto-detect)")
     
-    args = parser.parse_args()
+    args = parser.parse_args()  # Parse arguments from terminal
 
+    # Locate the trained model checkpoint file
     weights_path = find_weights_path(args.weights)
     if not weights_path:
         print("[ERROR] Model weights could not be found.")
@@ -196,16 +212,17 @@ def main():
         return
 
     print(f"Loading weights from: {weights_path}")
+    # Select GPU if available, otherwise CPU
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
     # Load Model ONCE into memory
     print("Loading model architecture...")
-    model = build_model(pretrained=False)
-    checkpoint = torch.load(weights_path, map_location=device, weights_only=False)
-    model.load_state_dict(checkpoint['model_state_dict'])
-    model.to(device)
-    model.eval()
+    model = build_model(pretrained=False)  # Create empty model structure
+    checkpoint = torch.load(weights_path, map_location=device, weights_only=False)  # Load saved checkpoint
+    model.load_state_dict(checkpoint['model_state_dict'])  # Load learned weights into model
+    model.to(device)  # Move model to GPU/CPU
+    model.eval()  # Set to evaluation mode
     print("Model loaded successfully!\n")
 
     # Initialize UV Sensor Monitor
@@ -217,7 +234,7 @@ def main():
     )
 
     try:
-        # Mode 1: Single argument passed
+        # Mode 1: Single argument passed on command line -> run once and exit
         if args.source:
             predict(model, device, args.source, uv_monitor=uv_monitor, args=args)
             return
@@ -228,7 +245,7 @@ def main():
             try:
                 user_input = input("Image URL / Path > ").strip()
                 if not user_input:
-                    continue
+                    continue  # Skip empty Enter presses
                 if user_input.lower() in ('q', 'quit', 'exit'):
                     print("Exiting.")
                     break
@@ -239,7 +256,7 @@ def main():
             except Exception as err:
                 print(f"[ERROR] An unexpected error occurred: {err}")
     finally:
-        uv_monitor.cleanup()
+        uv_monitor.cleanup()  # Always stop the UV monitor thread or release GPIO pins on exit
 
 if __name__ == "__main__":
-    main()
+    main()  # Run main() when executed from the command line

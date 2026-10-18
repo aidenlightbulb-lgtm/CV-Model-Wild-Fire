@@ -1,12 +1,12 @@
-import os
-import cv2
-import torch
-import tifffile
-import numpy as np
-import random
-from torch.utils.data import Dataset
-import albumentations as A
-from albumentations.pytorch import ToTensorV2
+import os  # File path and directory checks
+import cv2  # OpenCV for loading and resizing RGB images
+import torch  # PyTorch tensors
+import tifffile  # Reading 16-bit/32-bit thermal TIFF images
+import numpy as np  # Fast array math and padding
+import random  # Random numbers for thermal dropout
+from torch.utils.data import Dataset  # Base class for PyTorch datasets
+import albumentations as A  # Fast image augmentation library
+from albumentations.pytorch import ToTensorV2  # Converts numpy arrays to PyTorch tensors
 
 def letterbox_image(img, target_size=(512, 640)):
     """
@@ -14,31 +14,34 @@ def letterbox_image(img, target_size=(512, 640)):
     img: numpy array of shape (H, W, C)
     target_size: (H, W) -> (512, 640)
     """
-    h, w = img.shape[:2]
-    th, tw = target_size
+    h, w = img.shape[:2]  # Current image height and width
+    th, tw = target_size  # Target height (512) and width (640)
     
+    # Return immediately if the image is already the exact target size
     if h == th and w == tw:
         return img
         
+    # Find scale factor so the image fits inside target_size without stretching
     scale = min(tw / w, th / h)
-    new_w, new_h = int(w * scale), int(h * scale)
+    new_w, new_h = int(w * scale), int(h * scale)  # Scaled width and height
     
     # Resize image (cv2.resize expects W, H)
     resized = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+    # If cv2.resize stripped the channel axis (on 1-channel thermal images), add it back
     if len(resized.shape) == 2:
         resized = np.expand_dims(resized, axis=-1)
         
-    # Pad to target size
+    # Pad to target size (split leftover space evenly on top/bottom and left/right)
     top = (th - new_h) // 2
     bottom = th - new_h - top
     left = (tw - new_w) // 2
     right = tw - new_w - left
     
-    # Pad with zeros
+    # Pad with zeros (black borders) on height and width, leaving channels untouched
     pad_width = ((top, bottom), (left, right), (0, 0))
     padded = np.pad(resized, pad_width, mode='constant', constant_values=0)
     
-    return padded
+    return padded  # Return resized and padded image of shape (512, 640, C)
 
 class WildfireMultiModalDataset(Dataset):
     """
@@ -56,24 +59,24 @@ class WildfireMultiModalDataset(Dataset):
         rgb_transform: 3-channel photometric augmentations (SunFlare, Fog, ColorJitter).
         is_train: Boolean to enable training-specific behaviors like thermal dropout.
         """
-        self.data_list = data_list
-        self.transform = transform
-        self.rgb_transform = rgb_transform
-        self.is_train = is_train
+        self.data_list = data_list  # List of sample dictionaries (paths and labels)
+        self.transform = transform  # Geometric transforms applied to all 4 channels
+        self.rgb_transform = rgb_transform  # Lighting/color transforms applied only to RGB
+        self.is_train = is_train  # True if training (enables random thermal dropout)
         
     def __len__(self):
-        return len(self.data_list)
+        return len(self.data_list)  # Total number of images in the dataset
         
     def __getitem__(self, idx):
-        item = self.data_list[idx]
-        label = item['label']
+        item = self.data_list[idx]  # Get file paths and label for sample 'idx'
+        label = item['label']  # 1 = Fire, 0 = No Fire
         
         # 1. Load RGB
         rgb_path = item['rgb_path']
-        rgb = cv2.imread(rgb_path)
+        rgb = cv2.imread(rgb_path)  # Load image from disk (loads in BGR order)
         if rgb is None:
             raise FileNotFoundError(f"Could not read RGB image: {rgb_path}")
-        rgb = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB) # Shape: (H, W, 3)
+        rgb = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB) # Convert BGR to RGB; Shape: (H, W, 3)
         
         # 2. Letterbox RGB to exactly 640x512 (W=640, H=512)
         rgb = letterbox_image(rgb, target_size=(512, 640))
@@ -90,40 +93,42 @@ class WildfireMultiModalDataset(Dataset):
         # This forces the network to learn robust visual fire features rather than relying solely on heat
         use_thermal = thermal_path is not None and os.path.exists(thermal_path)
         if self.is_train and use_thermal and random.random() < 0.3:
-            use_thermal = False
+            use_thermal = False  # Drop thermal channel for this training step
 
         if use_thermal:
-            # FLAME 3 Dataset
+            # FLAME 3 Dataset: Read real thermal temperature map
             thermal = tifffile.imread(thermal_path)
             # Clip at 500C and normalize to 0.0 - 1.0
             thermal = np.clip(thermal, 0.0, 500.0) / 500.0
             thermal = thermal.astype(np.float32)
         else:
-            # Missing thermal or thermal dropout
+            # Missing thermal or thermal dropout: fill thermal channel with zeros
             thermal = np.zeros(rgb.shape[:2], dtype=np.float32)
             
-        # Ensure thermal is 2D, then expand to 3D for concatenation
+        # Ensure thermal is 2D, then expand to 3D (H, W, 1) for concatenation
         if len(thermal.shape) == 2:
             thermal = np.expand_dims(thermal, axis=-1)
             
+        # Resize and pad thermal image to match the (512, 640) RGB image
         thermal = letterbox_image(thermal, target_size=(512, 640))
             
         # 5. Stack to 4 channels
-        # Normalize RGB to 0.0 - 1.0 as float32 to match Thermal range
+        # Normalize RGB from 0-255 to 0.0-1.0 as float32 to match Thermal range
         rgb = rgb.astype(np.float32) / 255.0
         
-        # Concatenate into [R, G, B, Thermal]
+        # Concatenate into [R, G, B, Thermal] along the channel axis
         image_4c = np.concatenate([rgb, thermal], axis=-1) # Shape: (512, 640, 4)
         
         # 6. Apply 4-channel Spatial Augmentations (Albumentations natively supports 4 channels)
         if self.transform is not None:
             augmented = self.transform(image=image_4c)
-            image_4c = augmented['image']
+            image_4c = augmented['image']  # Output shape: (4, 512, 640) tensor
         else:
+            # Manually convert (H, W, C) -> (C, H, W) and wrap as a PyTorch tensor
             image_4c = np.transpose(image_4c, (2, 0, 1))
             image_4c = torch.from_numpy(image_4c)
             
-        # Return 4-channel tensor and label
+        # Return 4-channel tensor and binary label tensor
         return image_4c, torch.tensor([label], dtype=torch.float32)
 
 def get_rgb_transforms(is_train=True):
@@ -139,9 +144,10 @@ def get_rgb_transforms(is_train=True):
             A.RandomFog(alpha_coef=0.08, fog_coef_range=(0.2, 0.5), p=0.35),
             # Prevents overfitting to warm or bright hues
             A.ColorJitter(brightness=0.25, contrast=0.25, saturation=0.25, hue=0.1, p=0.5),
+            # Randomly adjusts image brightness and contrast
             A.RandomBrightnessContrast(brightness_limit=0.25, contrast_limit=0.25, p=0.4),
         ])
-    return None
+    return None  # No color augmentations during validation or testing
 
 def get_transforms(is_train=True):
     """
@@ -150,12 +156,14 @@ def get_transforms(is_train=True):
     """
     if is_train:
         return A.Compose([
-            A.HorizontalFlip(p=0.5),
-            A.VerticalFlip(p=0.5),
+            A.HorizontalFlip(p=0.5),  # 50% chance to flip left-right
+            A.VerticalFlip(p=0.5),  # 50% chance to flip upside-down
+            # Randomly zoom (90%-110%), shift slightly, and rotate (-15 to +15 degrees)
             A.Affine(scale=(0.9, 1.1), translate_percent=(-0.0625, 0.0625), rotate=(-15, 15), p=0.5, cval=0),
             ToTensorV2() # Converts HWC to CHW and creates torch Tensor
         ])
     else:
+        # For validation/testing, only convert numpy array to PyTorch tensor
         return A.Compose([
             ToTensorV2()
         ])

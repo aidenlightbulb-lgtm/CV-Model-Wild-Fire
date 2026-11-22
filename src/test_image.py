@@ -6,6 +6,7 @@ import argparse  # Command-line argument parsing
 import urllib.request  # Downloading images from web URLs
 import urllib.error  # Catching HTTP and network errors
 import numpy as np  # Array manipulation
+import tifffile  # Reading 16-bit/32-bit radiometric thermal TIFF images
 import torch  # PyTorch model inference
 from PIL import Image  # Loading and decoding image files
 
@@ -95,39 +96,90 @@ def load_image(source: str):
         print(f"[ERROR] Failed to load image: {e}")
         return None
 
-def preprocess_image(rgb: np.ndarray):
+def find_matching_thermal_tiff(rgb_source: str):
+    """If rgb_source is a local FLAME 3 RGB image, automatically locate its paired Celsius TIFF."""
+    if not rgb_source or rgb_source.startswith(('http://', 'https://')):
+        return None
+    source_path = os.path.abspath(rgb_source.strip().strip('"').strip("'"))
+    if not os.path.exists(source_path):
+        return None
+
+    stem = os.path.splitext(os.path.basename(source_path))[0]
+    curr = os.path.dirname(source_path)
+    for _ in range(3):
+        candidate_dir = os.path.join(curr, 'Thermal', 'Celsius TIFF')
+        for ext in ('.TIFF', '.tiff', '.tif', '.TIF'):
+            candidate = os.path.join(candidate_dir, stem + ext)
+            if os.path.exists(candidate):
+                return candidate
+        curr = os.path.dirname(curr)
+    return None
+
+def load_thermal(thermal_path: str):
+    """Loads a radiometric Celsius TIFF file and returns raw Celsius float32 array."""
+    if not thermal_path:
+        return None
+    thermal_path = thermal_path.strip().strip('"').strip("'")
+    if not os.path.exists(thermal_path):
+        print(f"[WARNING] Thermal TIFF file not found: {thermal_path}. Proceeding with zeroed thermal channel.")
+        return None
+    try:
+        return tifffile.imread(thermal_path).astype(np.float32)
+    except Exception as e:
+        print(f"[WARNING] Failed to read thermal TIFF ({e}). Proceeding with zeroed thermal channel.")
+        return None
+
+def preprocess_image(rgb: np.ndarray, thermal_celsius: np.ndarray = None):
     """
-    Prepares RGB image for the 4-channel EarlyFusionResNet18:
-    1. Letterboxes RGB directly to (512, 640).
-    2. Pre-allocates a 4-channel tensor where the 4th channel (thermal) is zeroed.
+    Prepares RGB (+ optional Thermal Celsius TIFF) for the 4-channel EarlyFusionResNet18:
+    1. Letterboxes RGB to (512, 640) and normalizes to [0.0, 1.0].
+    2. If thermal_celsius is provided, clips to [0, 500]C, normalizes to [0.0, 1.0], and letterboxes.
+       Otherwise, fills the 4th channel with zeros.
     """
-    # Resize & pad RGB to target size (512, 640)
     rgb_letterboxed = letterbox_image(rgb, target_size=(512, 640))
-    
-    # Pre-allocate 4-channel float32 buffer with zeros
-    # Channel 0, 1, 2 = RGB (normalized 0.0 - 1.0), Channel 3 = Thermal (0.0)
     image_4c = np.zeros((512, 640, 4), dtype=np.float32)
     image_4c[:, :, :3] = rgb_letterboxed.astype(np.float32) / 255.0
+
+    if thermal_celsius is not None:
+        thermal_norm = np.clip(thermal_celsius, 0.0, 500.0) / 500.0
+        if len(thermal_norm.shape) == 2:
+            thermal_norm = np.expand_dims(thermal_norm, axis=-1)
+        thermal_letterboxed = letterbox_image(thermal_norm, target_size=(512, 640))
+        image_4c[:, :, 3] = thermal_letterboxed[:, :, 0]
     
-    # Transpose HWC (512, 640, 4) -> CHW (4, 512, 640) and add batch dimension -> (1, 4, 512, 640)
     tensor = torch.from_numpy(image_4c.transpose(2, 0, 1)).unsqueeze(0)
     return tensor
 
-def predict(model, device, image_source: str, uv_monitor=None, args=None):
-    """Loads image, runs inference, and displays results."""
+def predict(model, device, image_source: str, thermal_source: str = None, uv_monitor=None, args=None):
+    """Loads RGB (and optional Thermal TIFF), runs 4-channel inference, and displays results."""
+    if thermal_source is None and "|" in image_source:
+        parts = image_source.split("|", 1)
+        image_source, thermal_source = parts[0].strip(), parts[1].strip()
+
     rgb = load_image(image_source)  # Load image from URL or file path
     if rgb is None:
         return
 
+    if thermal_source is None and (args is None or not getattr(args, 'no_auto_thermal', False)):
+        thermal_source = find_matching_thermal_tiff(image_source)
+
+    thermal_celsius = load_thermal(thermal_source) if thermal_source else None
+
     # Prepare 4-channel input tensor and send to GPU/CPU
-    input_tensor = preprocess_image(rgb).to(device)
+    input_tensor = preprocess_image(rgb, thermal_celsius=thermal_celsius).to(device)
 
     # Run model inference without tracking gradients
     with torch.no_grad():
         output = model(input_tensor)  # Raw logit score
         prob = torch.sigmoid(output).item()  # Convert logit to probability (0.0 to 1.0)
 
-    print("\n" + "=" * 55)
+    print("\n" + "=" * 60)
+    if thermal_celsius is not None:
+        print(f"  Input Modality    : 4-Channel (RGB + Radiometric Thermal TIFF)")
+        print(f"  Thermal File      : {os.path.basename(thermal_source)}")
+        print(f"  Thermal Temp Range: {thermal_celsius.min():.1f} C to {thermal_celsius.max():.1f} C")
+    else:
+        print(f"  Input Modality    : 3-Channel RGB (Thermal Channel Zeroed)")
     print(f"  Raw CV Probability: {prob * 100:.2f}%")
     
     # If UV sensor monitor is active, combine camera prediction with UV pulse data
@@ -153,7 +205,9 @@ def predict(model, device, image_source: str, uv_monitor=None, args=None):
         if d['fusion_status'] == 'VERIFIED_FLAME':
             print("  Prediction        : [!] VERIFIED FIRE DETECTED")
         elif d['fusion_status'] == 'UNVERIFIED_CANDIDATE':
-            print("  Prediction        : [?] UNVERIFIED FIRE (Possible False Positive)")
+            print("  Prediction        : [?] UNVERIFIED FIRE (Possible False Positive - 0 UV Pulses)")
+        elif d['fusion_status'] == 'PARTIAL_VERIFICATION':
+            print("  Prediction        : [!] FIRE DETECTED (Partial UV Confirmation)")
         else:
             pred = d['confidence'] > args.uv_conf_thresh
             print(f"  Prediction        : {'[!] FIRE DETECTED' if pred else '[OK] NO FIRE'}")
@@ -164,7 +218,7 @@ def predict(model, device, image_source: str, uv_monitor=None, args=None):
             print("  Prediction        : [!] FIRE DETECTED")
         else:
             print("  Prediction        : [OK] NO FIRE")
-    print("=" * 55 + "\n")
+    print("=" * 60 + "\n")
 
 def find_weights_path(weights_arg: str):
     """Search for weights file in common project directories."""
@@ -192,6 +246,8 @@ def main():
     # Define command-line arguments
     parser = argparse.ArgumentParser(description="Test wildfire model on an image from the web or local disk.")
     parser.add_argument("source", nargs="?", default=None, help="Image URL or local file path (optional)")
+    parser.add_argument("--thermal", type=str, default=None, help="Optional path to radiometric Thermal .TIFF image")
+    parser.add_argument("--no-auto-thermal", action="store_true", help="Disable auto-pairing FLAME 3 RGB images with their Thermal TIFF")
     parser.add_argument("--weights", type=str, default="weights/best_model.pt", help="Path to model weights")
     
     # UV Sensor Fusion Arguments
@@ -200,6 +256,7 @@ def main():
     parser.add_argument("--uv-conf-thresh", type=float, default=0.50, help="Minimum CV confidence to verify")
     parser.add_argument("--uv-pulse-thresh", type=int, default=3, help="Minimum UV pulses in window to verify")
     parser.add_argument("--mock-uv", action="store_true", help="Force mock mode for UV sensor (default: auto-detect)")
+    parser.add_argument("--no-uv", action="store_true", help="Disable UV sensor fusion and run CV+Thermal only")
     
     args = parser.parse_args()  # Parse arguments from terminal
 
@@ -225,22 +282,24 @@ def main():
     model.eval()  # Set to evaluation mode
     print("Model loaded successfully!\n")
 
-    # Initialize UV Sensor Monitor
-    print("Initializing UV Sensor Monitor...")
-    uv_monitor = UVSensorMonitor(
-        pin=args.uv_pin, 
-        mock_mode=args.mock_uv, 
-        window_duration_ms=args.uv_window
-    )
+    # Initialize UV Sensor Monitor (unless --no-uv is specified)
+    uv_monitor = None
+    if not args.no_uv:
+        print("Initializing UV Sensor Monitor...")
+        uv_monitor = UVSensorMonitor(
+            pin=args.uv_pin, 
+            mock_mode=args.mock_uv, 
+            window_duration_ms=args.uv_window
+        )
 
     try:
         # Mode 1: Single argument passed on command line -> run once and exit
         if args.source:
-            predict(model, device, args.source, uv_monitor=uv_monitor, args=args)
+            predict(model, device, args.source, thermal_source=args.thermal, uv_monitor=uv_monitor, args=args)
             return
 
         # Mode 2: Interactive loop (keeps model in memory for fast testing)
-        print("Enter an image URL or local file path to test (or type 'q' or 'exit' to quit):")
+        print("Enter an image URL or local file path to test (or 'rgb_path | thermal_tiff_path', or 'q' to quit):")
         while True:
             try:
                 user_input = input("Image URL / Path > ").strip()
@@ -249,14 +308,15 @@ def main():
                 if user_input.lower() in ('q', 'quit', 'exit'):
                     print("Exiting.")
                     break
-                predict(model, device, user_input, uv_monitor=uv_monitor, args=args)
+                predict(model, device, user_input, thermal_source=args.thermal, uv_monitor=uv_monitor, args=args)
             except (KeyboardInterrupt, EOFError):
                 print("\nExiting.")
                 break
             except Exception as err:
                 print(f"[ERROR] An unexpected error occurred: {err}")
     finally:
-        uv_monitor.cleanup()  # Always stop the UV monitor thread or release GPIO pins on exit
+        if uv_monitor is not None:
+            uv_monitor.cleanup()  # Always stop the UV monitor thread or release GPIO pins on exit
 
 if __name__ == "__main__":
     main()  # Run main() when executed from the command line

@@ -9,7 +9,8 @@ __pycache__/
 # Checkpoints and models
 *.pt
 *.pth
-weights/
+weights/*
+!weights/best_model.pt
 
 # Data and datasets
 data/

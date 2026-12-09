@@ -111,18 +111,20 @@ def verify_fire_detections(detections: List[Dict[str, Any]],
                            cv_conf_threshold: float = 0.50, 
                            uv_pulse_threshold: int = 3,
                            uv_boost_factor: float = 1.15,
+                           uv_penalty_factor: float = 0.70,
                            suppress_unverified: bool = False) -> List[Dict[str, Any]]:
     """
-    Fuses candidate bounding boxes from the vision model with UV sensor data to 
-    reduce false positives (e.g. hot rocks, sun glare).
+    Fuses candidate fire predictions from the vision model with UV-C phototube sensor data
+    to reduce false positives (e.g. hot rocks, sun glare, autumn foliage).
     
     Args:
         detections: List of detection dicts. Example:
-                    {'label': 'fire', 'confidence': 0.65, 'bbox': [x1, y1, x2, y2]}
+                    {'label': 'fire', 'confidence': 0.65, 'bbox': None}
         uv_status: Output dict from UVSensorMonitor.get_uv_status()
         cv_conf_threshold: Minimum CV confidence needed to apply fusion rules.
         uv_pulse_threshold: Minimum raw pulses in the time window to verify a flame.
-        uv_boost_factor: Multiplier to boost the CV confidence of verified flames.
+        uv_boost_factor: Multiplier to boost the CV confidence of UV-verified flames.
+        uv_penalty_factor: Multiplier to penalize CV confidence when UV sensor sees 0 pulses.
         suppress_unverified: If True, completely filters out unverified candidates.
         
     Returns:
@@ -130,35 +132,38 @@ def verify_fire_detections(detections: List[Dict[str, Any]],
     """
     processed_detections = []  # Final list of checked detections
     
-    for det in detections:  # Check each object detected by the camera model
-        label = det.get('label', '').lower()  # Object class name (e.g., 'fire')
+    for det in detections:  # Check each prediction from the camera model
+        label = det.get('label', '').lower()  # Class name (e.g., 'fire')
         conf = det.get('confidence', 0.0)  # Camera model confidence (0.0 to 1.0)
         
         # Create a new dict to avoid mutating original inputs unintentionally
         fused_det = det.copy()
         
         # Add metadata for debugging and logging
+        fused_det['raw_cv_confidence'] = conf
         fused_det['uv_pulse_count'] = uv_status['raw_pulse_count']
         fused_det['uv_score'] = uv_status['uv_score']
         
         # Only verify detections labeled as fire/flame that meet the minimum camera confidence
         if label in ['fire', 'flame'] and conf >= cv_conf_threshold:
             if uv_status['raw_pulse_count'] >= uv_pulse_threshold:
-                # Both camera and UV sensor agree there is a fire
+                # Both camera and UV sensor agree there is an active flame
                 fused_det['fusion_status'] = "VERIFIED_FLAME"
                 # Boost confidence, maxing out at 1.0
                 fused_det['confidence'] = min(1.0, conf * uv_boost_factor)
             elif uv_status['raw_pulse_count'] == 0:
-                # Camera sees fire, but UV sensor sees zero UV pulses (likely false alarm)
+                # Camera sees fire, but UV sensor sees zero UV pulses (possible sun glare / false alarm)
                 fused_det['fusion_status'] = "UNVERIFIED_CANDIDATE"
-                # Optional penalization could be applied here
+                # Penalize confidence because zero UV-C photons were detected
+                fused_det['confidence'] = conf * uv_penalty_factor
                 if suppress_unverified:
-                    continue  # Filter out this false positive
+                    continue  # Filter out this unverified candidate
             else:
-                # Camera sees fire and UV sensor has weak activity (below threshold)
+                # Camera sees fire and UV sensor has weak activity (1 to uv_pulse_threshold-1 pulses)
                 fused_det['fusion_status'] = "PARTIAL_VERIFICATION"
+                fused_det['confidence'] = min(1.0, conf * 1.05)
         else:
-            # Non-fire class (e.g., 'person') or confidence too low to evaluate
+            # Non-fire class or CV confidence below threshold
             fused_det['fusion_status'] = "NOT_EVALUATED"
             
         processed_detections.append(fused_det)  # Add updated detection to results

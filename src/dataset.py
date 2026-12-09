@@ -76,27 +76,35 @@ class WildfireMultiModalDataset(Dataset):
         rgb = cv2.imread(rgb_path)  # Load image from disk (loads in BGR order)
         if rgb is None:
             raise FileNotFoundError(f"Could not read RGB image: {rgb_path}")
-        rgb = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB) # Convert BGR to RGB; Shape: (H, W, 3)
+        rgb = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)  # Convert BGR to RGB; Shape: (H, W, 3)
         
-        # 2. Letterbox RGB to exactly 640x512 (W=640, H=512)
-        rgb = letterbox_image(rgb, target_size=(512, 640))
-
-        # 3. Apply RGB-only photometric augmentations (Sun Flare, Fog, Color Jitter, Brightness)
-        # Applied BEFORE stacking thermal, simulating glare/fog on RGB imagery
+        # 2. Apply RGB-only photometric augmentations BEFORE letterboxing
+        # Applying before letterbox_image prevents black padding borders from being turned gray/orange by fog/flare
         if self.rgb_transform is not None:
             augmented_rgb = self.rgb_transform(image=rgb)
             rgb = augmented_rgb['image']
 
-        # 4. Load or Create Thermal
+        # 3. Letterbox RGB to exactly 640x512 (W=640, H=512)
+        rgb = letterbox_image(rgb, target_size=(512, 640))
+
+        # 4. Load or Create Thermal with Symmetric Modality Dropout
         thermal_path = item.get('thermal_path')
-        # Thermal Dropout: During training, randomly zero out thermal 30% of the time
-        # This forces the network to learn robust visual fire features rather than relying solely on heat
-        use_thermal = thermal_path is not None and os.path.exists(thermal_path)
-        if self.is_train and use_thermal and random.random() < 0.3:
-            use_thermal = False  # Drop thermal channel for this training step
+        has_thermal = thermal_path is not None and os.path.exists(thermal_path)
+        use_thermal = has_thermal
+        drop_rgb_for_thermal = False
+
+        if self.is_train and has_thermal:
+            r = random.random()
+            if r < 0.25:
+                # Thermal Dropout (25%): zero out thermal so model can still detect fire from RGB alone
+                use_thermal = False
+            elif r < 0.45:
+                # RGB Occlusion / Nighttime Dropout (20%): heavily dim RGB when thermal is present
+                # Forces the model's 4th channel (Thermal) to detect hidden/smoke-obscured hotspots
+                drop_rgb_for_thermal = True
 
         if use_thermal:
-            # FLAME 3 Dataset: Read real thermal temperature map
+            # FLAME 3 Dataset: Read real thermal temperature map (in degrees Celsius)
             thermal = tifffile.imread(thermal_path)
             # Clip at 500C and normalize to 0.0 - 1.0
             thermal = np.clip(thermal, 0.0, 500.0) / 500.0
@@ -115,6 +123,9 @@ class WildfireMultiModalDataset(Dataset):
         # 5. Stack to 4 channels
         # Normalize RGB from 0-255 to 0.0-1.0 as float32 to match Thermal range
         rgb = rgb.astype(np.float32) / 255.0
+        if drop_rgb_for_thermal:
+            # Simulate dense smoke/nighttime darkness (scale RGB down to 0-10% brightness)
+            rgb = rgb * random.uniform(0.0, 0.10)
         
         # Concatenate into [R, G, B, Thermal] along the channel axis
         image_4c = np.concatenate([rgb, thermal], axis=-1) # Shape: (512, 640, 4)

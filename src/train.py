@@ -10,7 +10,7 @@ from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_sc
 from tqdm import tqdm  # Terminal progress bars
 
 from dataset import WildfireMultiModalDataset, get_transforms, get_rgb_transforms  # Custom dataset and augmentations
-from model import build_model  # 4-channel ResNet-18 model builder
+from model import build_model  # 4-channel YOLOv7-tiny model builder
 
 class FocalLoss(nn.Module):
     """
@@ -187,9 +187,10 @@ def scan_wildfire(base_dir):
 
 def main():
     # --- Configuration ---
-    num_epochs = 10  # Total number of training passes over the dataset
+    num_epochs = 15  # Total number of training passes over the dataset
     batch_size = 16  # Number of images processed per step
-    learning_rate = 1e-4  # Step size for weight updates
+    learning_rate = 2e-4  # Step size for weight updates
+    num_workers = 4  # Parallel CPU workers for fast image loading & augmentation
     
     # Define absolute paths to project root and weights dir safely (works from any working directory)
     current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -253,18 +254,32 @@ def main():
     )
     
     # Create DataLoaders to feed batches of images into the model
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=0, pin_memory=True)
-    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, num_workers=0, pin_memory=True)
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=True,
+        persistent_workers=(num_workers > 0),
+    )
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=True,
+        persistent_workers=(num_workers > 0),
+    )
     
     # --- Model, Loss, Optimizer ---
-    model = build_model(pretrained=True).to(device)  # Build pretrained 4-channel ResNet-18
+    model = build_model(pretrained=True).to(device)  # Build pretrained 4-channel YOLOv7-tiny
     
     # Using Focal Loss with alpha=0.55 to prevent false alarms from bright sun glare/fog
     criterion = FocalLoss(alpha=0.55, gamma=2.0, reduction='mean')
     
-    # AdamW optimizer updates model weights; ReduceLROnPlateau halves learning rate if F1 stalls
+    # AdamW optimizer with cosine annealing smoothly decays learning rate over training
     optimizer = optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-4)
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=0.5, patience=5)
+    scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs, eta_min=1e-6)
     
     # --- Training Loop ---
     best_f1 = 0.0  # Track highest validation F1 score seen so far
@@ -286,14 +301,15 @@ def main():
         print(f"Train - Loss: {train_loss:.4f} | Acc: {train_acc:.4f} | Prec: {train_prec:.4f} | Rec: {train_rec:.4f} | F1: {train_f1:.4f}")
         print(f"Val   - Loss: {val_loss:.4f} | Acc: {val_acc:.4f} | Prec: {val_prec:.4f} | Rec: {val_rec:.4f} | F1: {val_f1:.4f}")
         
-        # Scheduler steps on F1 score (lowers learning rate if validation F1 stops improving)
-        scheduler.step(val_f1)
+        # Step cosine learning rate scheduler at the end of each epoch
+        scheduler.step()
         
         # Save best model checkpoint whenever validation F1 improves
         if val_f1 > best_f1:
             best_f1 = val_f1
             print(f"New best F1 score: {best_f1:.4f}. Saving model to {best_model_path}")
             torch.save({
+                'arch': 'yolov7-tiny',
                 'epoch': epoch,
                 'model_state_dict': model.state_dict(),
                 'optimizer_state_dict': optimizer.state_dict(),

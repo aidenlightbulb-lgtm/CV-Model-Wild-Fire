@@ -8,6 +8,23 @@ from torch.utils.data import Dataset  # Base class for PyTorch datasets
 import albumentations as A  # Fast image augmentation library
 from albumentations.pytorch import ToTensorV2  # Converts numpy arrays to PyTorch tensors
 
+def resize_to_fit(img, target_size=(512, 640)):
+    """
+    Proportionally resizes an image to fit within target_size (H, W) without adding padding.
+    """
+    h, w = img.shape[:2]
+    th, tw = target_size
+    if h == th and w == tw:
+        return img
+    scale = min(tw / w, th / h)
+    new_w, new_h = max(1, int(w * scale)), max(1, int(h * scale))
+    if new_w == w and new_h == h:
+        return img
+    resized = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+    if len(resized.shape) == 2:
+        resized = np.expand_dims(resized, axis=-1)
+    return resized
+
 def letterbox_image(img, target_size=(512, 640)):
     """
     Resizes and pads the image to match the target_size (H, W).
@@ -21,15 +38,8 @@ def letterbox_image(img, target_size=(512, 640)):
     if h == th and w == tw:
         return img
         
-    # Find scale factor so the image fits inside target_size without stretching
-    scale = min(tw / w, th / h)
-    new_w, new_h = int(w * scale), int(h * scale)  # Scaled width and height
-    
-    # Resize image (cv2.resize expects W, H)
-    resized = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
-    # If cv2.resize stripped the channel axis (on 1-channel thermal images), add it back
-    if len(resized.shape) == 2:
-        resized = np.expand_dims(resized, axis=-1)
+    resized = resize_to_fit(img, target_size=target_size)
+    new_h, new_w = resized.shape[:2]
         
     # Pad to target size (split leftover space evenly on top/bottom and left/right)
     top = (th - new_h) // 2
@@ -78,13 +88,15 @@ class WildfireMultiModalDataset(Dataset):
             raise FileNotFoundError(f"Could not read RGB image: {rgb_path}")
         rgb = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)  # Convert BGR to RGB; Shape: (H, W, 3)
         
-        # 2. Apply RGB-only photometric augmentations BEFORE letterboxing
-        # Applying before letterbox_image prevents black padding borders from being turned gray/orange by fog/flare
+        # 2. Proportionally downscale RGB to fit inside (512, 640) BEFORE photometric transforms
+        # This avoids running fog/glare on multi-megapixel images (~80x faster) while still
+        # running BEFORE black letterbox padding so padding borders stay pure black.
+        rgb = resize_to_fit(rgb, target_size=(512, 640))
         if self.rgb_transform is not None:
             augmented_rgb = self.rgb_transform(image=rgb)
             rgb = augmented_rgb['image']
 
-        # 3. Letterbox RGB to exactly 640x512 (W=640, H=512)
+        # 3. Pad RGB to exactly 640x512 (W=640, H=512)
         rgb = letterbox_image(rgb, target_size=(512, 640))
 
         # 4. Load or Create Thermal with Symmetric Modality Dropout
@@ -170,7 +182,7 @@ def get_transforms(is_train=True):
             A.HorizontalFlip(p=0.5),  # 50% chance to flip left-right
             A.VerticalFlip(p=0.5),  # 50% chance to flip upside-down
             # Randomly zoom (90%-110%), shift slightly, and rotate (-15 to +15 degrees)
-            A.Affine(scale=(0.9, 1.1), translate_percent=(-0.0625, 0.0625), rotate=(-15, 15), p=0.5, cval=0),
+            A.Affine(scale=(0.9, 1.1), translate_percent=(-0.0625, 0.0625), rotate=(-15, 15), p=0.5, fill=0),
             ToTensorV2() # Converts HWC to CHW and creates torch Tensor
         ])
     else:

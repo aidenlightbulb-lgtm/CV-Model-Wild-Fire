@@ -18,7 +18,7 @@ if sys.platform == "win32":
     except Exception:
         pass  # Ignore if terminal does not support reconfiguring
 
-from model import build_model  # Builds the 4-channel ResNet-18 architecture
+from model import build_model  # Builds the 4-channel YOLOv7-tiny architecture
 from dataset import letterbox_image  # Resizes and pads images to (512, 640)
 from uv_validation import UVSensorMonitor, verify_fire_detections  # Hardware UV sensor fusion
 
@@ -131,7 +131,7 @@ def load_thermal(thermal_path: str):
 
 def preprocess_image(rgb: np.ndarray, thermal_celsius: np.ndarray = None):
     """
-    Prepares RGB (+ optional Thermal Celsius TIFF) for the 4-channel EarlyFusionResNet18:
+    Prepares RGB (+ optional Thermal Celsius TIFF) for the 4-channel EarlyFusionYOLOv7Tiny:
     1. Letterboxes RGB to (512, 640) and normalizes to [0.0, 1.0].
     2. If thermal_celsius is provided, clips to [0, 500]C, normalizes to [0.0, 1.0], and letterboxes.
        Otherwise, fills the 4th channel with zeros.

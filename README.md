@@ -11,7 +11,7 @@ Conventional RGB-only wildfire classification models suffer from two major failu
 2. **Missed Sub-Canopy / Smoke-Obscured Hotspots (False Negatives)** when dense smoke or darkness hides visible orange flames while high-temperature combustion is occurring below.
 
 To solve both problems within the compute budget of an edge computer (e.g., Raspberry Pi / Jetson), this project implements a **two-stage multi-modal architecture**:
-* **Stage 1 — Early-Fusion 4-Channel CNN (`EarlyFusionResNet18`):** Modifies the first convolutional layer (`conv1`) of an ImageNet-pretrained ResNet-18 to accept 4 spatially aligned channels `[Red, Green, Blue, Thermal_Celsius]` at `640×512` resolution.
+* **Stage 1 — Early-Fusion 4-Channel CNN (`EarlyFusionYOLOv7Tiny`):** Adapts the COCO-pretrained YOLOv7-tiny ELAN-tiny backbone + SPPCSPC-tiny spatial pyramid pooling neck (~3.12M parameters) to accept 4 spatially aligned channels `[Red, Green, Blue, Thermal_Celsius]` at `640×512` resolution, feeding Global Avg + Max pooling into a binary fire classification head.
 * **Stage 2 — Hardware UV-C Phototube Verification (`UVSensorMonitor`):** Integrates digital pulse streams from a solar-blind UV-C phototube (Hamamatsu UVtron R2868, sensitive to $185\text{–}260\text{ nm}$ hydrocarbon flame emission) over a sliding time window (`500 ms`) to verify or penalize candidate visual detections.
 
 ---
@@ -21,7 +21,7 @@ To solve both problems within the compute budget of an edge computer (e.g., Rasp
 ```text
 CV Model Wild Fire/
 ├── src/
-│   ├── model.py           # 4-Channel EarlyFusionResNet18 architecture
+│   ├── model.py           # 4-Channel EarlyFusionYOLOv7Tiny architecture (ELAN-tiny + SPPCSPC-tiny)
 │   ├── dataset.py         # Unified multi-modal loader, letterboxing, glare/fog augmentations & modality dropout
 │   ├── train.py           # Training pipeline with class-balanced Focal Loss & chronological sequence splitting
 │   ├── test_image.py      # Interactive & CLI inference script supporting URLs, local RGB, and Thermal .TIFFs
@@ -47,7 +47,7 @@ CV Model Wild Fire/
 3. **Symmetric Modality Dropout & Atmospheric Augmentations:**
    * **Photometric Augmentations (RGB-only, applied pre-letterbox):** `RandomSunFlare`, `RandomFog`, `ColorJitter`, and `RandomBrightnessContrast`.
    * **Thermal Dropout (25%):** Randomly zeroes the thermal channel during FLAME 3 training so the network retains high accuracy when deployed with RGB-only feeds.
-   * **RGB Occlusion Dropout (20%):** Heavily dims RGB during FLAME 3 training so `conv1`'s 4th channel weights learn to detect high-temperature thermal hotspots even when visible flames are obscured.
+   * **RGB Occlusion Dropout (20%):** Heavily dims RGB during FLAME 3 training so `stem0`'s 4th channel weights learn to detect high-temperature thermal hotspots even when visible flames are obscured.
 
 ---
 

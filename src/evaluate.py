@@ -25,7 +25,7 @@ def evaluate_split(model, data_list, device, batch_size=32):
         rgb_transform=None,
         is_train=False,
     )
-    loader = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=0)
+    loader = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=4, pin_memory=(device.type == "cuda"))
 
     all_probs, all_targets = [], []
     model.eval()
@@ -129,6 +129,7 @@ def main():
     num_params = sum(p.numel() for p in model.parameters())
     fp32_size_mb = (num_params * 4) / (1024 ** 2)
     avg_ms, fps = benchmark_edge_latency(model, device)
+    print(f"Architecture      : {model.__class__.__name__}")
     print(f"Parameters        : {num_params:,} ({fp32_size_mb:.2f} MB pure FP32 weights)")
     print(f"Single-Frame Speed: {avg_ms:.2f} ms/frame ({fps:.1f} FPS on {device.type.upper()})")
 
